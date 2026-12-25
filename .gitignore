@@ -1,0 +1,9 @@
+.env
+.env.*
+!.env.example
+state.json
+state.json.tmp-*
+bot.log
+*.log
+node_modules/
+.DS_Store
