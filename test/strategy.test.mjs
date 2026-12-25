@@ -6,7 +6,8 @@ import test from 'node:test';
 
 import {
   PARAMS, dailyLock, entriesAllowed, exitReason,
-  feedFresh, planEntries, rankCandidates, regimeSignal, sessionState, summarize,
+  feedFresh, mppm, planEntries, racePlan, rankCandidates, regimeSignal,
+  requiredDailyReturn, sessionState, summarize,
 } from '../node/strategy.mjs';
 import { base32Lower, computeBindNonce } from '../node/bind.mjs';
 import { createBot, nextClientOrderId, parseVenueError, parseYahooChart } from '../node/bot.mjs';
@@ -91,31 +92,81 @@ test('sizing respects per-symbol cap, gross cap, and minimum basket', () => {
   assert.deepEqual(planEntries({ equity, candidates: candidates.slice(0, 2) }), []);
 });
 
-test('exit rules: stop, trailing lock, hard target, flip, flatten', () => {
+test('exit rules: wide stop only, no trailing/hard target, flip, flatten', () => {
   const pos = { entryPrice: 100, peakPrice: 100 };
-  assert.equal(exitReason({ pos, price: 98, heldDirection: 1, minuteOfDay: 700 }), 'stop_loss');
-  assert.equal(exitReason({ pos, price: 110, heldDirection: 1, minuteOfDay: 700 }), 'hard_target');
-  const peaked = { entryPrice: 100, peakPrice: 104 };
-  assert.equal(exitReason({ pos: peaked, price: 102.3, heldDirection: 1, minuteOfDay: 700 }), 'trailing_lock');
+  assert.equal(exitReason({ pos, price: 96.4, heldDirection: 1, minuteOfDay: 700 }), 'stop_loss');
+  assert.equal(exitReason({ pos, price: 98, heldDirection: 1, minuteOfDay: 700 }), null, 'no tight stop');
+  assert.equal(exitReason({ pos, price: 130, heldDirection: 1, minuteOfDay: 700 }), null, 'winners run');
+  const peaked = { entryPrice: 100, peakPrice: 120 };
+  assert.equal(exitReason({ pos: peaked, price: 110, heldDirection: 1, minuteOfDay: 700 }), null, 'no trailing lock');
   assert.equal(exitReason({ pos, price: 100.5, flipDirection: -1, heldDirection: 1, minuteOfDay: 700 }), 'regime_flip');
   assert.equal(exitReason({ pos, price: 100.5, flipDirection: 1, heldDirection: -1, minuteOfDay: 700 }), 'regime_flip');
   assert.equal(exitReason({ pos, price: 100.5, flipDirection: 1, heldDirection: 1, minuteOfDay: PARAMS.flattenMin }), 'flatten_close');
   assert.equal(exitReason({ pos, price: 101, heldDirection: 1, minuteOfDay: 700 }), null);
 });
 
-test('daily locks: portfolio target +4.5% and stop -1.5%', () => {
+test('daily locks: wide portfolio stop -5%, no fixed target', () => {
   const start = 100_000;
-  assert.equal(dailyLock({ startEquity: start, equity: 104_600 }), 'daily_target');
-  assert.equal(dailyLock({ startEquity: start, equity: 98_400 }), 'daily_stop');
-  assert.equal(dailyLock({ startEquity: start, equity: 101_400 }), null);
+  assert.equal(dailyLock({ startEquity: start, equity: 130_000 }), null, 'no fixed target lock');
+  assert.equal(dailyLock({ startEquity: start, equity: 94_900 }), 'daily_stop');
+  assert.equal(dailyLock({ startEquity: start, equity: 96_000 }), null);
   assert.equal(dailyLock({ startEquity: start, equity: 99_000 }), null);
+});
+
+test('race maths: MPPM formula and required daily return invert each other', () => {
+  // Two flat splits + three +6.58% days lands at the leader-flat ~8.5.
+  assert.ok(Math.abs(mppm([0, 0, 0.0658, 0.0658, 0.0658]) - 8.5) < 0.05);
+  assert.ok(Math.abs(mppm([0, 0, 0, 0, 0])) < 1e-12);
+  assert.equal(mppm([0.1, -1, 0, 0, 0]), -100, 'ruin split is the -100 floor');
+  for (const target of [8.5, 12, 16]) {
+    const need = requiredDailyReturn({ targetMppm: target, realizedReturns: [0, 0], remainingDays: 3 });
+    assert.ok(Math.abs(mppm([0, 0, need, need, need]) - target) < 1e-9);
+  }
+  // A banked big day lowers the remaining need; a loss raises it.
+  const afterWin = requiredDailyReturn({ targetMppm: 12, realizedReturns: [0, 0, 0.15], remainingDays: 2 });
+  const afterLoss = requiredDailyReturn({ targetMppm: 12, realizedReturns: [0, 0, -0.03], remainingDays: 2 });
+  assert.ok(afterWin < 0.1015 && afterLoss > 0.1015);
+});
+
+test('race plan: locked, defensive, chase, and impossible target still chases', () => {
+  // Already beating the target with flat days left: stop, protect it.
+  const locked = racePlan({ targetMppm: 8.5, realizedReturns: [0, 0, 0.2, 0.2], remainingDays: 1 });
+  assert.equal(locked.mode, 'locked');
+  assert.equal(locked.grossScale, 0);
+  assert.ok(locked.requiredDaily <= 0);
+  // Small remaining need: halve gross.
+  const defensive = racePlan({ targetMppm: 8.5, realizedReturns: [0, 0, 0.12, 0.12], remainingDays: 1 });
+  assert.equal(defensive.mode, 'defensive');
+  assert.equal(defensive.grossScale, PARAMS.defensiveGrossScale);
+  // Normal chase at maximum gross. No intraday lock on day one: today
+  // alone cannot secure the win, and banking at pace kills the tail.
+  const chase = racePlan({ targetMppm: 12, realizedReturns: [0, 0], remainingDays: 3 });
+  assert.equal(chase.mode, 'chase');
+  assert.equal(chase.grossScale, 1);
+  assert.ok(Math.abs(chase.requiredDaily - 0.1015) < 0.001);
+  assert.equal(chase.dailyTargetPct, Infinity);
+  // Last day, pace nearly banked: lock threshold is today's securing
+  // return, and reaching it banks the day.
+  const lastDay = racePlan({ targetMppm: 12, realizedReturns: [0, 0, 0.1, 0.1], remainingDays: 1 });
+  assert.ok(Math.abs(lastDay.dailyTargetPct - 0.1044) < 0.001);
+  // Impossible target (realised losses cap the score): still chase at
+  // full gross with no target lock -- the leader may fall.
+  const impossible = racePlan({ targetMppm: 29.7, realizedReturns: [0, 0, -0.05, -0.05], remainingDays: 1 });
+  assert.equal(impossible.requiredDaily, Infinity);
+  assert.equal(impossible.mode, 'chase');
+  assert.equal(impossible.grossScale, 1);
+  assert.equal(impossible.dailyTargetPct, Infinity);
+  // Dynamic lock: reaching today's securing return banks the day.
+  assert.equal(dailyLock({ startEquity: 100_000, equity: 110_500, targetPct: lastDay.dailyTargetPct }), 'daily_target');
+  assert.equal(dailyLock({ startEquity: 100_000, equity: 105_000, targetPct: lastDay.dailyTargetPct }), null);
+  assert.equal(dailyLock({ startEquity: 100_000, equity: 200_000, targetPct: Infinity }), null);
 });
 
 test('entries: window, first-entry deadline, rounds, flat book', () => {
   const base = { direction: 1, roundsToday: 0, firstEntryDone: false, bookFlat: true };
   assert.equal(entriesAllowed({ ...base, minuteOfDay: 9 * 60 + 59 }), false);
   assert.equal(entriesAllowed({ ...base, minuteOfDay: 10 * 60 }), true);
-  assert.equal(entriesAllowed({ ...base, minuteOfDay: 12 * 60 + 1 }), false, 'first entry after 12:00 refused');
+  assert.equal(entriesAllowed({ ...base, minuteOfDay: 13 * 60 + 1 }), false, 'first entry after 13:00 refused');
   assert.equal(entriesAllowed({ ...base, minuteOfDay: 13 * 60, firstEntryDone: true, roundsToday: 1 }), true);
   assert.equal(entriesAllowed({ ...base, minuteOfDay: 10 * 60, direction: 0 }), false);
   assert.equal(entriesAllowed({ ...base, minuteOfDay: 10 * 60, bookFlat: false }), false, 'no refill');

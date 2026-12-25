@@ -2,15 +2,17 @@
 // Node 22+, standard library only. Runs outside the make.fun sandbox on the
 // entrant's own machine against https://api.predicted.gg.
 //
-// Strategy (see strategy.mjs): selective 30-minute opening-range breakout
-// regime from QQQ/SPY/SMH (first entry by 12:00 ET or flat all day); long
-// 3x levered ETFs in uptrends, long inverse ETFs in downtrends; one basket
-// per round, no refilling stopped slots, max 3 rounds/day; sqrt-score
-// weighted, capped at 24% of equity per symbol (venue cap is 25% per
-// opening order) and 190% gross; bot-managed stop/trailing per position;
-// portfolio daily stop -1.5% and daily target +4.5% flatten everything and
-// end the day; flat by 15:52 ET, never overnight. Only the 28/29/30 Dec
-// 2026 sessions are traded.
+// Strategy (see strategy.mjs): WINNER-TAKE-ALL. Only P(final MPPM beats
+// the leader) is optimised; a negative score is accepted. OR30 breakout
+// regime from QQQ/SPY/SMH (first entry by 13:00 ET or flat all day); long
+// 3x levered ETFs in uptrends, long inverse ETFs in downtrends; free
+// flips, slot refill, max 3 rounds/day; capped at 24.5% of equity per
+// symbol (venue cap is 25% per opening order) and 200% gross (196%
+// realised with 8 names); wide guards only (position stop -3.5%,
+// portfolio daily stop -5%), no trailing/target lock -- winners run
+// until the dynamic race target is mathematically secured with flat
+// days to spare (see racePlan) or the session ends; flat by 15:52 ET,
+// never overnight. Only the 28/29/30 Dec 2026 sessions are traded.
 //
 // predicted.gg serves no quotes, so signals come from Yahoo Finance 1-minute
 // bars (external feed, used for decisions only; market orders fill at the
@@ -25,6 +27,9 @@
 //   PREDICTED_API_URL API base, default https://api.predicted.gg
 //   BOT_STATE_FILE    persistent state path, default ../state.json
 //   BOT_LOG_FILE      JSON-lines log path, default ../bot.log
+//   RACE_TARGET_FILE  JSON {"targetMppm": n, "realizedReturns": [...]}
+//                     refreshed from the leaderboard after each session;
+//                     re-read every cycle, default target MPPM 10
 //   POLL_SEC          seconds between cycles, default 25 (clamped 15-60)
 // Flags: --dry-run (decide and log, send nothing), --once (one cycle),
 //        --wait (outside a session, wait instead of exiting)
@@ -33,9 +38,9 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, renameSync, writeF
 import { dirname, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import {
-  ALL_SYMBOLS, PARAMS, dailyLock, entriesAllowed,
-  etClock, exitReason, feedFresh, planEntries, rankCandidates, regimeSignal,
-  sessionState, summarize,
+  ALL_SYMBOLS, FLAT_SPLITS, PARAMS, SESSION_DATES, dailyLock, entriesAllowed,
+  etClock, exitReason, feedFresh, planEntries, racePlan, rankCandidates,
+  regimeSignal, sessionState, summarize,
 } from './strategy.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
@@ -124,6 +129,11 @@ export function createBot(options = {}) {
     nowFn = () => Date.now(),
     logger = null,
     params = PARAMS,
+    // JSON file outside the repo, refreshed from the leaderboard after
+    // each session: {"targetMppm": 12, "realizedReturns": [0, 0]}.
+    // Re-read every cycle so an update lands without a restart.
+    raceTargetPath = null,
+    raceTarget = null,
   } = options;
 
   const state = dryRun ? emptyState() : loadState(statePath);
@@ -143,6 +153,33 @@ export function createBot(options = {}) {
 
   function persist() {
     if (!dryRun) saveState(statePath, state);
+  }
+
+  /**
+   * Current race plan: target MPPM from the race-target file (or the
+   * configured default), realised splits = the two flat days plus any
+   * finished race day recorded in state, remaining days = today onward.
+   * A malformed target file never stops trading: it falls back to the
+   * default target and logs.
+   */
+  function currentRacePlan(dateKey) {
+    let targetMppm = params.targetMppmDefault;
+    let fileRealized = null;
+    const fromFile = raceTarget ?? (() => {
+      if (!raceTargetPath || !existsSync(raceTargetPath)) return null;
+      try { return JSON.parse(readFileSync(raceTargetPath, 'utf8')); } catch (err) {
+        log('race_target_unreadable', { message: err.message });
+        return null;
+      }
+    })();
+    if (Number.isFinite(fromFile?.targetMppm)) targetMppm = fromFile.targetMppm;
+    if (Array.isArray(fromFile?.realizedReturns)) fileRealized = fromFile.realizedReturns;
+    const finished = SESSION_DATES
+      .filter((d) => d < dateKey && Number.isFinite(state.days[d]?.returnPct))
+      .map((d) => state.days[d].returnPct);
+    const realizedReturns = fileRealized ?? [...FLAT_SPLITS, ...finished];
+    const remainingDays = Math.max(1, SESSION_DATES.filter((d) => d >= dateKey).length);
+    return { targetMppm, realizedReturns, remainingDays, ...racePlan({ targetMppm, realizedReturns, remainingDays, params }) };
   }
 
   async function api(path, init = {}) {
@@ -391,11 +428,20 @@ export function createBot(options = {}) {
     };
     day.peakEquity = Math.max(day.peakEquity ?? equity, equity);
     state.days[session.dateKey] = day;
+    const plan = currentRacePlan(session.dateKey);
+    if (plan.mode === 'locked' && day.status !== 'done') {
+      // Flat remaining days already beat the target: protect the score.
+      day.status = 'halted';
+      day.haltReason = 'target_locked';
+    }
     persist();
 
     // Flatten window or an already-halted day: only exits, no new risk.
     if (session.flattenTime || day.status === 'halted') {
       const sold = positions.size ? await flattenAll(positions, session.flattenTime ? 'flatten_close' : day.haltReason) : 0;
+      if (positions.size === 0 || sold >= positions.size) {
+        day.returnPct = equity / day.startEquity - 1;
+      }
       if (session.flattenTime && sold === 0 && positions.size === 0) {
         day.status = 'done';
         persist();
@@ -405,14 +451,22 @@ export function createBot(options = {}) {
       return { action: 'flat_only', equity, sold, remaining, dayStatus: day.status, session };
     }
 
-    const lock = dailyLock({ startEquity: day.startEquity, equity, params });
+    const lock = dailyLock({
+      startEquity: day.startEquity, equity, params, targetPct: plan.dailyTargetPct,
+    });
     if (lock) {
       day.status = 'halted';
       day.haltReason = lock;
       persist();
       const sold = await flattenAll(positions, lock);
-      log('daily_lock', { lock, equity, startEquity: day.startEquity, sold });
-      return { action: 'daily_lock', lock, equity, sold, session };
+      const after = await fetchAccountAndPositions().catch(() => ({ equity }));
+      day.returnPct = after.equity / day.startEquity - 1;
+      persist();
+      log('daily_lock', {
+        lock, equity, startEquity: day.startEquity, sold,
+        targetMppm: plan.targetMppm, requiredDaily: plan.requiredDaily, mode: plan.mode,
+      });
+      return { action: 'daily_lock', lock, equity, sold, session, plan };
     }
 
     let summaries = {};
@@ -463,23 +517,43 @@ export function createBot(options = {}) {
       persist();
     }
 
-    // Entries: one fresh basket per round, only from a flat book (no
-    // refilling stopped slots -- backtested as chop churn), only with a
-    // fully confirmed regime and a fresh feed. Size from start-of-day
+    // Entries: fresh basket from flat, or refill of empty slots while
+    // the held basket's direction still confirms (grid: refill wins in
+    // winner-take-all mode). Held symbols are never re-bought, gross
+    // headroom is computed from live marks, size from start-of-day
     // equity, as backtested.
+    const heldDirection = positions.size
+      ? (state.positions[[...positions.keys()][0]]?.direction ?? 1)
+      : 0;
+    const isRefill = positions.size > 0 && direction !== 0 && direction === heldDirection
+      && positions.size < params.maxPositions;
     let entries = 0;
-    if (feed.fresh && entriesAllowed({
+    if (feed.fresh && plan.grossScale > 0 && entriesAllowed({
       minuteOfDay: session.minuteOfDay,
       direction,
-      roundsToday: day.rounds ?? 0,
+      roundsToday: isRefill ? 0 : (day.rounds ?? 0),
       firstEntryDone: day.firstEntryDone ?? false,
       cooldownUntilMinute: day.cooldownUntilMinute ?? 0,
-      bookFlat: positions.size === 0,
+      bookFlat: positions.size === 0 || isRefill,
       params,
     })) {
-      const candidates = rankCandidates(summaries, direction, { nowMs: now, params });
-      const plan = planEntries({ equity: day.startEquity, candidates, params });
-      for (const item of plan) {
+      const candidates = rankCandidates(summaries, direction, { nowMs: now, params })
+        .filter((c) => !positions.has(c.symbol));
+      const heldGross = [...positions.values()]
+        .reduce((a, p) => a + Math.abs(p.qty) * (p.markPrice ?? 0), 0);
+      const headroomFrac = Math.max(0,
+        params.grossFrac * plan.grossScale - heldGross / day.startEquity);
+      const entryPlan = planEntries({
+        equity: day.startEquity,
+        candidates,
+        params: {
+          ...params,
+          grossFrac: headroomFrac,
+          maxPositions: params.maxPositions - positions.size,
+          minPositions: isRefill ? 1 : params.minPositions,
+        },
+      });
+      for (const item of entryPlan) {
         const priceHint = summaries[item.symbol]?.last ?? null;
         const result = await placeOrder({
           symbol: item.symbol, side: 'buy', notional: item.notional,
@@ -500,10 +574,11 @@ export function createBot(options = {}) {
         persist();
       }
       if (entries > 0) {
-        day.rounds = (day.rounds ?? 0) + 1;
+        if (!isRefill) day.rounds = (day.rounds ?? 0) + 1;
         day.firstEntryDone = true;
         persist();
-        log('basket_opened', { direction, entries, round: day.rounds, score });
+        log(isRefill ? 'basket_refilled' : 'basket_opened',
+          { direction, entries, round: day.rounds, score, raceMode: plan.mode });
       }
     }
 
@@ -511,8 +586,9 @@ export function createBot(options = {}) {
       dateKey: session.dateKey, minuteOfDay: session.minuteOfDay, equity,
       dayPct: equity / day.startEquity - 1, score, direction,
       held: [...positions.keys()], entries, exits,
+      targetMppm: plan.targetMppm, requiredDaily: plan.requiredDaily, raceMode: plan.mode,
     });
-    return { action: 'traded', equity, score, direction, entries, exits, session };
+    return { action: 'traded', equity, score, direction, entries, exits, session, plan };
   }
 
   return { cycle, reconcile, placeOrder, state, log };
@@ -537,6 +613,7 @@ async function main() {
     dryRun,
     statePath: process.env.BOT_STATE_FILE?.trim() || resolve(HERE, '..', 'state.json'),
     logPath: process.env.BOT_LOG_FILE?.trim() || resolve(HERE, '..', 'bot.log'),
+    raceTargetPath: process.env.RACE_TARGET_FILE?.trim() || null,
   });
   bot.log('bot_start', { dryRun, once, pollSec, commit8: dryRun ? 'dry-run' : commit8 });
 
